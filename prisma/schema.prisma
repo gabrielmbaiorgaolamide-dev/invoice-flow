@@ -1,0 +1,251 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum InvoiceStatus {
+  DRAFT
+  PENDING_NRS_VERIFICATION
+  ISSUED
+  PARTIALLY_PAID
+  PAID
+  CANCELLED
+}
+
+enum AccountType {
+  BUSINESS
+  SUSPENSE
+}
+
+model Business {
+  id String @id @default(uuid())
+
+  name  String
+  email String @unique
+
+  currency String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  customers Customer[]
+  invoices  Invoice[]
+  accounts  Account[]
+}
+
+model Customer {
+  id String @id @default(uuid())
+
+  businessId String
+
+  name  String
+  email String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id])
+
+  invoices Invoice[]
+
+  @@index([businessId])
+}
+
+model Account {
+  id String @id @default(uuid())
+
+  businessId String?
+
+  type AccountType @default(BUSINESS)
+
+  currency String
+
+  balance      Decimal @db.Decimal(18, 2)
+  lockedAmount Decimal @default("0.00") @db.Decimal(18, 2)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  business Business? @relation(fields: [businessId], references: [id])
+
+  payments      Payment[]
+  ledgerEntries LedgerEntry[]
+
+  @@index([businessId])
+}
+
+model Invoice {
+  id String @id @default(uuid())
+
+  businessId String
+  customerId String
+
+  invoiceNumber String @unique
+
+  currency String
+
+  subtotal    Decimal @db.Decimal(18, 2)
+  vatAmount   Decimal @db.Decimal(18, 2)
+  whtAmount   Decimal @db.Decimal(18, 2)
+  totalAmount Decimal @db.Decimal(18, 2)
+
+  amountPaid Decimal? @default("0.00") @db.Decimal(18, 2)
+
+  status InvoiceStatus
+
+  nrsReference String? @unique
+
+  paymentLink String?
+
+  issuedAt DateTime?
+
+  cancellationReason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id])
+  customer Customer @relation(fields: [customerId], references: [id])
+
+  lineItems InvoiceLineItem[]
+
+  statusHistory InvoiceStatusHistory[]
+  payments      Payment[]
+  ledgerEntries LedgerEntry[]
+
+  @@index([businessId])
+  @@index([customerId])
+}
+
+model InvoiceLineItem {
+  id String @id @default(uuid())
+
+  invoiceId String
+
+  description String
+
+  quantity  Decimal @db.Decimal(18, 2)
+  unitPrice Decimal @db.Decimal(18, 2)
+
+  vatRate Decimal @db.Decimal(5, 2)
+  whtRate Decimal @db.Decimal(5, 2)
+
+  subtotal  Decimal @db.Decimal(18, 2)
+  vatAmount Decimal @db.Decimal(18, 2)
+  whtAmount Decimal @db.Decimal(18, 2)
+  total     Decimal @db.Decimal(18, 2)
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+
+  @@index([invoiceId])
+}
+
+model IdempotencyKey {
+  id           String   @id @default(uuid())
+  key          String   @unique
+  requestPath  String
+  responseBody String?
+  createdAt    DateTime @default(now())
+}
+
+model WebhookLog {
+  id           String    @id @default(uuid())
+  provider     String
+  rawBody      String
+  headers      String
+  signature    String
+  processed    Boolean   @default(false)
+  processedAt  DateTime?
+  errorMessage String?
+  paymentRef   String?
+  nrsReference String?
+  receivedAt   DateTime  @default(now())
+
+  @@index([paymentRef])
+}
+
+enum PaymentStatus {
+  INITIATED
+  PROCESSING
+  COMPLETED
+  FAILED
+  REVERSED
+}
+
+model InvoiceStatusHistory {
+  id         String         @id @default(uuid())
+  invoiceId  String
+  fromStatus InvoiceStatus?
+  toStatus   InvoiceStatus
+  reason     String?
+  createdAt  DateTime       @default(now())
+  invoice    Invoice        @relation(fields: [invoiceId], references: [id])
+
+  @@index([invoiceId])
+}
+
+model FxQuote {
+  id           String    @id @default(uuid())
+  fromCurrency String
+  toCurrency   String
+  rate         Decimal   @db.Decimal(20, 10)
+  expiresAt    DateTime
+  locked       Boolean   @default(false)
+  lockedAt     DateTime?
+  createdAt    DateTime  @default(now())
+  payments     Payment[]
+}
+
+model Payment {
+  id                String        @id @default(uuid())
+  invoiceId         String
+  payerAccountId    String
+  amount            Decimal       @db.Decimal(18, 2)
+  currency          String
+  settlementAmount  Decimal?      @db.Decimal(18, 2)
+  status            PaymentStatus @default(INITIATED)
+  providerReference String?       @unique
+  idempotencyKey    String        @unique
+  fxQuoteId         String?
+  initiatedAt       DateTime      @default(now())
+  completedAt       DateTime?
+  failedAt          DateTime?
+  reversedAt        DateTime?
+  updatedAt         DateTime      @updatedAt
+
+  invoice       Invoice       @relation(fields: [invoiceId], references: [id])
+  payerAccount  Account       @relation(fields: [payerAccountId], references: [id])
+  fxQuote       FxQuote?      @relation(fields: [fxQuoteId], references: [id])
+  ledgerEntries LedgerEntry[]
+
+  @@index([invoiceId])
+}
+
+enum LedgerEntryType {
+  DEBIT
+  CREDIT
+}
+
+model LedgerEntry {
+  id             String          @id @default(uuid())
+  accountId      String
+  invoiceId      String?
+  paymentId      String?
+  entryType      LedgerEntryType
+  amount         Decimal         @db.Decimal(18, 2)
+  currency       String
+  description    String
+  counterEntryId String?         @unique
+  createdAt      DateTime        @default(now())
+
+  account Account  @relation(fields: [accountId], references: [id])
+  invoice Invoice? @relation(fields: [invoiceId], references: [id])
+  payment Payment? @relation(fields: [paymentId], references: [id])
+
+  @@index([accountId])
+  @@index([invoiceId])
+}

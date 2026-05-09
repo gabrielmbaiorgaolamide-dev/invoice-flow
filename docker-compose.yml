@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: invoiceflow-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: invoiceflow
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d invoiceflow']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: invoiceflow-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/invoiceflow
+      PORT: 3000
+      NODE_ENV: production
+      NRS_SECRET_KEY: ${NRS_SECRET_KEY:-dev-nrs-secret-change-me}
+      PAYMENT_SERVICE_SECRET_KEY: ${PAYMENT_SERVICE_SECRET_KEY:-dev-payment-secret-change-me}
+    ports:
+      - '3000:3000'
+
+volumes:
+  postgres_data:
