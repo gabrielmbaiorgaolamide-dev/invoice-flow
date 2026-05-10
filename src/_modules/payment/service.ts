@@ -10,16 +10,18 @@ import { signWebhookPayload } from '../../utils/webhook.utils';
 
 type PrismaTx = Prisma.TransactionClient;
 
+// FAILED and REVERSED are distinct terminal states with different lifecycles:
+//   FAILED   — provider never settled; in-flight funds are unwound from suspense
+//              back to the payer. Recipient was never credited.
+//   REVERSED — a previously COMPLETED payment is being undone (refund/chargeback)
+//              after the recipient was already credited. Wired up at the schema
+//              level for forward compatibility; the simulator only exercises FAILED.
 export const VALID_PAYMENT_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> =
   {
     INITIATED: [PaymentStatus.PROCESSING],
-    PROCESSING: [
-      PaymentStatus.COMPLETED,
-      PaymentStatus.FAILED,
-      PaymentStatus.REVERSED,
-    ],
-    COMPLETED: [],
-    FAILED: [PaymentStatus.REVERSED],
+    PROCESSING: [PaymentStatus.COMPLETED, PaymentStatus.FAILED],
+    COMPLETED: [PaymentStatus.REVERSED],
+    FAILED: [],
     REVERSED: [],
   };
 
@@ -40,6 +42,7 @@ async function transitionPaymentStatus(
   if (locked.status === toStatus) return null;
 
   const allowed = VALID_PAYMENT_TRANSITIONS[locked.status];
+
   if (!allowed.includes(toStatus)) {
     throw new BadRequestError(
       `Invalid payment status transition: ${locked.status} -> ${toStatus}`,
@@ -79,12 +82,14 @@ export class PaymentService {
     const existingKey = await prisma.idempotencyKey.findUnique({
       where: { key: `payment:${idempotencyKey}` },
     });
+
     if (existingKey) return JSON.parse(existingKey.responseBody!);
 
     // 2. Validate payer account
     const payerAccount = await prisma.account.findUnique({
       where: { id: payerAccountId },
     });
+
     if (!payerAccount) throw new NotFoundError('Payer account not found');
 
     const availableBalance = Money.from(payerAccount.balance).subtract(
@@ -115,6 +120,7 @@ export class PaymentService {
     let recipientAccount = await prisma.account.findFirst({
       where: { businessId: recipientBusinessId, currency: invoiceCurrency },
     });
+
     if (!recipientAccount) {
       recipientAccount = await prisma.account.create({
         data: {
@@ -139,6 +145,7 @@ export class PaymentService {
           data: {
             invoiceId,
             payerAccountId,
+            recipientAccountId: recipientAccount.id,
             amount: paymentAmountMoney.toDB(),
             currency: paymentCurrency,
             settlementAmount: settlementAmount.toDB(),
@@ -149,25 +156,16 @@ export class PaymentService {
           },
         });
 
-        // INITIATED -> PROCESSING the moment funds are locked + ledger debit fires
+        // INITIATED -> PROCESSING the moment funds physically move into suspense
         await transitionPaymentStatus(
           tx,
           newPayment.id,
           PaymentStatus.PROCESSING,
         );
+
         await tx.payment.update({
           where: { id: newPayment.id },
           data: { status: PaymentStatus.PROCESSING },
-        });
-
-        // Lock payer funds
-        await tx.account.update({
-          where: { id: payerAccountId },
-          data: {
-            lockedAmount: Money.from(payerAccount.lockedAmount)
-              .add(paymentAmountMoney)
-              .toDB(),
-          },
         });
 
         // Suspense account in payment currency holds funds while in-flight
@@ -177,7 +175,28 @@ export class PaymentService {
             paymentCurrency,
           );
 
-        // Ledger debit entry
+        // Model A: physically move money from payer to suspense at initiation.
+        // Account.balance follows the ledger journal at every step — there is
+        // no "locked but not moved" intermediate state.
+        await tx.account.update({
+          where: { id: payerAccountId },
+          data: {
+            balance: Money.from(payerAccount.balance)
+              .subtract(paymentAmountMoney)
+              .toDB(),
+          },
+        });
+
+        await tx.account.update({
+          where: { id: paymentSuspense.id },
+          data: {
+            balance: Money.from(paymentSuspense.balance)
+              .add(paymentAmountMoney)
+              .toDB(),
+          },
+        });
+
+        // Ledger debit pair mirrors the balance move.
         await this.ledgerService.recordPaymentDebit(tx, {
           payerAccountId,
           suspenseAccountId: paymentSuspense.id,
@@ -227,7 +246,6 @@ export class PaymentService {
       invoiceCurrency,
       settlementAmount,
       recipientAccount,
-      payerAccount,
     }).catch(console.error);
 
     return {
@@ -244,7 +262,6 @@ export class PaymentService {
     invoiceCurrency: string;
     settlementAmount: Money;
     recipientAccount: Account;
-    payerAccount: Account;
   }) {
     const {
       payment,
@@ -253,7 +270,6 @@ export class PaymentService {
       invoiceCurrency,
       settlementAmount,
       recipientAccount,
-      payerAccount,
     } = options;
 
     // Simulate provider processing delay
@@ -270,15 +286,12 @@ export class PaymentService {
         payment,
         settlementAmount,
         recipientAccount,
-        payerAccount,
         invoiceCurrency,
         invoiceNumber,
       });
     } else {
-      await this.reversePayment({
+      await this.failPayment({
         payment,
-        payerAccount,
-        recipientAccount,
         invoiceNumber,
       });
     }
@@ -317,7 +330,6 @@ export class PaymentService {
     payment: Payment;
     settlementAmount: Money;
     recipientAccount: Account;
-    payerAccount: Account;
     invoiceCurrency: string;
     invoiceNumber: string;
   }) {
@@ -325,7 +337,6 @@ export class PaymentService {
       payment,
       settlementAmount,
       recipientAccount,
-      payerAccount,
       invoiceCurrency,
       invoiceNumber,
     } = options;
@@ -344,20 +355,24 @@ export class PaymentService {
         data: { status: PaymentStatus.COMPLETED, completedAt: new Date() },
       });
 
-      // Deduct from payer + release lock
+      // Settlement: invoice-currency suspense → recipient account.
+      // Payer.balance was already reduced at initiation under Model A, so the
+      // settlement leg only debits suspense and credits the recipient.
+      const invoiceSuspense =
+        await this.ledgerService.getOrCreateSuspenseAccount(
+          tx,
+          invoiceCurrency,
+        );
+
       await tx.account.update({
-        where: { id: payment.payerAccountId },
+        where: { id: invoiceSuspense.id },
         data: {
-          balance: Money.from(payerAccount.balance)
-            .subtract(Money.from(payment.amount))
-            .toDB(),
-          lockedAmount: Money.from(payerAccount.lockedAmount)
-            .subtract(Money.from(payment.amount))
+          balance: Money.from(invoiceSuspense.balance)
+            .subtract(settlementAmount)
             .toDB(),
         },
       });
 
-      // Credit recipient
       await tx.account.update({
         where: { id: recipientAccount.id },
         data: {
@@ -367,16 +382,9 @@ export class PaymentService {
         },
       });
 
-      // Settlement: invoice-currency suspense → recipient account
-      const invoiceSuspense =
-        await this.ledgerService.getOrCreateSuspenseAccount(
-          tx,
-          invoiceCurrency,
-        );
-
       await this.ledgerService.recordPaymentSettlement(tx, {
         suspenseAccountId: invoiceSuspense.id,
-        recipientAccountId: recipientAccount.id,
+        recipientAccountId: payment.recipientAccountId,
         amount: settlementAmount,
         currency: invoiceCurrency,
         invoiceId: payment.invoiceId,
@@ -386,54 +394,65 @@ export class PaymentService {
     });
   }
 
-  private async reversePayment(options: {
+  // Provider rejected the payment before it ever settled. Unwinds the Model A
+  // initiation move: payment-currency suspense → payer. Recipient is untouched
+  // because they were never credited. Distinct from REVERSED, which would
+  // unwind a previously COMPLETED payment (refund/chargeback).
+  private async failPayment(options: {
     payment: Payment;
-    payerAccount: Account;
-    recipientAccount: Account;
     invoiceNumber: string;
   }) {
-    const { payment, payerAccount, invoiceNumber } = options;
+    const { payment, invoiceNumber } = options;
+    const paymentAmount = Money.from(payment.amount);
 
     await prisma.$transaction(async (tx) => {
-      // Reversal happens atomically with the failure, so we transition
-      // PROCESSING -> REVERSED directly. Returns null on replay.
       const locked = await transitionPaymentStatus(
         tx,
         payment.id,
-        PaymentStatus.REVERSED,
+        PaymentStatus.FAILED,
       );
+
       if (!locked) return;
 
       await tx.payment.update({
         where: { id: payment.id },
         data: {
-          status: PaymentStatus.REVERSED,
+          status: PaymentStatus.FAILED,
           failedAt: new Date(),
-          reversedAt: new Date(),
         },
       });
 
-      // Release locked funds back to payer
-      await tx.account.update({
-        where: { id: payment.payerAccountId },
-        data: {
-          lockedAmount: Money.from(payerAccount.lockedAmount)
-            .subtract(Money.from(payment.amount))
-            .toDB(),
-        },
-      });
-
-      // Reversal: payment-currency suspense → payer account
       const paymentSuspense =
         await this.ledgerService.getOrCreateSuspenseAccount(
           tx,
           payment.currency,
         );
 
-      await this.ledgerService.recordPaymentReversal(tx, {
+      // Reverse the Model A initiation move: pull out of suspense, return to payer.
+      await tx.account.update({
+        where: { id: paymentSuspense.id },
+        data: {
+          balance: Money.from(paymentSuspense.balance)
+            .subtract(paymentAmount)
+            .toDB(),
+        },
+      });
+
+      const payerAccount = await tx.account.findUniqueOrThrow({
+        where: { id: payment.payerAccountId },
+      });
+
+      await tx.account.update({
+        where: { id: payment.payerAccountId },
+        data: {
+          balance: Money.from(payerAccount.balance).add(paymentAmount).toDB(),
+        },
+      });
+
+      await this.ledgerService.recordPaymentFailure(tx, {
         suspenseAccountId: paymentSuspense.id,
         payerAccountId: payment.payerAccountId,
-        amount: Money.from(payment.amount),
+        amount: paymentAmount,
         currency: payment.currency,
         invoiceId: payment.invoiceId,
         paymentId: payment.id,

@@ -122,7 +122,10 @@ export class LedgerService {
     });
   }
 
-  async recordPaymentReversal(
+  // Unwinds the initiation move when a PROCESSING payment is rejected by the
+  // provider. Mirror image of recordPaymentDebit. Recipient never appears
+  // because they were never credited in the first place.
+  async recordPaymentFailure(
     tx: PrismaTx,
     options: {
       suspenseAccountId: string;
@@ -139,7 +142,7 @@ export class LedgerService {
       creditAccountId: options.payerAccountId,
       amount: options.amount,
       currency: options.currency,
-      description: `Payment reversed for invoice ${options.invoiceNumber}`,
+      description: `Payment failed for invoice ${options.invoiceNumber}`,
       invoiceId: options.invoiceId,
       paymentId: options.paymentId,
     });

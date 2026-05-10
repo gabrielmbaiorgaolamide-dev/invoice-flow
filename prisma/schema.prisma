@@ -8,7 +8,6 @@ datasource db {
 }
 
 enum InvoiceStatus {
-  DRAFT
   PENDING_NRS_VERIFICATION
   ISSUED
   PARTIALLY_PAID
@@ -72,8 +71,9 @@ model Account {
 
   business Business? @relation(fields: [businessId], references: [id])
 
-  payments      Payment[]
-  ledgerEntries LedgerEntry[]
+  payments         Payment[]     @relation("PayerAccount")
+  receivedPayments Payment[]     @relation("RecipientAccount")
+  ledgerEntries    LedgerEntry[]
 
   @@index([businessId])
 }
@@ -201,28 +201,31 @@ model FxQuote {
 }
 
 model Payment {
-  id                String        @id @default(uuid())
-  invoiceId         String
-  payerAccountId    String
-  amount            Decimal       @db.Decimal(18, 2)
-  currency          String
-  settlementAmount  Decimal?      @db.Decimal(18, 2)
-  status            PaymentStatus @default(INITIATED)
-  providerReference String?       @unique
-  idempotencyKey    String        @unique
-  fxQuoteId         String?
-  initiatedAt       DateTime      @default(now())
-  completedAt       DateTime?
-  failedAt          DateTime?
-  reversedAt        DateTime?
-  updatedAt         DateTime      @updatedAt
+  id                 String        @id @default(uuid())
+  invoiceId          String
+  payerAccountId     String
+  recipientAccountId String
+  amount             Decimal       @db.Decimal(18, 2)
+  currency           String
+  settlementAmount   Decimal?      @db.Decimal(18, 2)
+  status             PaymentStatus @default(INITIATED)
+  providerReference  String?       @unique
+  idempotencyKey     String        @unique
+  fxQuoteId          String?
+  initiatedAt        DateTime      @default(now())
+  completedAt        DateTime?
+  failedAt           DateTime?
+  reversedAt         DateTime?
+  updatedAt          DateTime      @updatedAt
 
-  invoice       Invoice       @relation(fields: [invoiceId], references: [id])
-  payerAccount  Account       @relation(fields: [payerAccountId], references: [id])
-  fxQuote       FxQuote?      @relation(fields: [fxQuoteId], references: [id])
-  ledgerEntries LedgerEntry[]
+  invoice          Invoice       @relation(fields: [invoiceId], references: [id])
+  payerAccount     Account       @relation("PayerAccount", fields: [payerAccountId], references: [id])
+  recipientAccount Account       @relation("RecipientAccount", fields: [recipientAccountId], references: [id])
+  fxQuote          FxQuote?      @relation(fields: [fxQuoteId], references: [id])
+  ledgerEntries    LedgerEntry[]
 
   @@index([invoiceId])
+  @@index([recipientAccountId])
 }
 
 enum LedgerEntryType {

@@ -23,22 +23,62 @@ suspense account on initiation, then on settlement the suspense account is
 debited and the recipient credited. This avoids the classic mistake of
 debiting and crediting the same account in one entry.
 
+**Balance follows the ledger** Every ledger pair is paired with
+the equivalent `Account.balance` move in the same transaction. At
+initiation the payer's balance is decremented and the suspense balance
+incremented; at settlement the suspense balance is decremented and the
+recipient's balance incremented; on failure the suspense → payer move is
+reversed in both the journal and the balances. There is no "locked but not
+moved" intermediate state where `balance` and the journal disagree, so
+`SUM(LedgerEntry where account = X, signed)` always equals `Account.balance`
+for any account at any moment, including mid-flight. The legacy
+`Account.lockedAmount` column is retained on the schema for forward
+compatibility (card auths, escrow holds) but is not written to by the
+payment flow.
+
 **Invoice lifecycle.** Invoices are created in `PENDING_NRS_VERIFICATION`
-rather than `DRAFT` or `ISSUED` to model the regulatory reality: a Nigerian
-invoice is not legally usable until the NRS has registered it. The async
-NRS callback flips the row to `ISSUED` (with `nrsReference`, `paymentLink`,
-`issuedAt`) or `CANCELLED` (with `cancellationReason`). From `ISSUED`, the
-state machine progresses through `PARTIALLY_PAID` to `PAID`. Every change is
-captured in `InvoiceStatusHistory`, providing the timeline required by the
-spec.
+to model the regulatory reality: a Nigerian invoice is not legally usable
+until the NRS has registered it. The async NRS callback flips the row to
+`ISSUED` (with `nrsReference`, `paymentLink`, `issuedAt`) or `CANCELLED`
+(with `cancellationReason`). From `ISSUED`, the state machine progresses
+through `PARTIALLY_PAID` to `PAID`. Every change is captured in
+`InvoiceStatusHistory`, providing the timeline required by the spec.
+
+`DRAFT` is intentionally **not** part of the enum. Because every invoice
+that reaches `POST /invoices` is immediately submitted to the NRS for
+verification, a `DRAFT` value would be unreachable in the current flow and
+keeping it in the schema would be misleading. A future iteration could
+reintroduce `DRAFT` as the genuine pre-submission state in which the
+invoice's line items, customer and currency are still editable. The flow
+would then be: `POST /invoices` creates the invoice in `DRAFT`; `PATCH
+/invoices/:id` allows edits while in `DRAFT`; a new `POST
+/invoices/:id/submit-for-verification` endpoint freezes the invoice and
+moves it to `PENDING_NRS_VERIFICATION`, after which no field other than
+status, `nrsReference`, `paymentLink`, `issuedAt`, `amountPaid` and
+`cancellationReason` may change. This editing workflow was deliberately
+left out of the present implementation to keep the focus on the financial
+correctness, idempotency and double-entry concerns the assessment
+prioritises.
 
 **Payment lifecycle.** `PaymentStatus` is `INITIATED → PROCESSING →
-{COMPLETED | FAILED | REVERSED}`. A payment is created `INITIATED`, locked
-into `PROCESSING` once funds are reserved on the payer account and the
-ledger debit is written, and only then handed to the simulated provider.
-Allowed transitions live in a constant (`VALID_PAYMENT_TRANSITIONS`) and
-are checked under `SELECT … FOR UPDATE` so a duplicate provider callback
-can't move `COMPLETED → COMPLETED` or jump from `REVERSED → COMPLETED`.
+{COMPLETED | FAILED}`, with a separate `COMPLETED → REVERSED` edge for
+post-completion refunds/chargebacks. A payment is created `INITIATED`,
+moved to `PROCESSING` in the same transaction that physically debits the
+payer and credits the suspense account, and only then handed to the
+simulated provider. Allowed transitions live in a constant
+(`VALID_PAYMENT_TRANSITIONS`) and are checked under `SELECT … FOR UPDATE`
+so a duplicate provider callback can't move `COMPLETED → COMPLETED` or
+jump from a terminal state back into the flow.
+
+**FAILED vs REVERSED.** These are distinct terminal states on purpose.
+`FAILED` means the provider rejected the payment before settlement: the
+recipient was never credited, and the only cleanup is to unwind the
+initiation move (suspense → payer) so the books net to zero. `REVERSED`
+means a previously `COMPLETED` payment is being undone after the fact —
+the recipient was credited and now needs to be debited, and the payer
+credited back. They produce different ledger sequences and have
+dedicated timestamps (`failedAt`, `reversedAt`) on the `Payment` row. The
+simulator only exercises the `FAILED` path;
 
 **FX handling.** A `FxQuote` is taken from `FxService` and the row is
 locked (`locked`, `lockedAt`, `expiresAt`) the moment a payment binds to it
@@ -126,8 +166,8 @@ COMPLETED)` so replays are mathematically a no-op.
    separate row keyed by `(businessId, currency)`.
 10. **No state-machine check.** A `failed` payment that later gets a
     spurious `completed` callback is accepted. Allowed transitions
-    (`INITIATED → PROCESSING → COMPLETED|FAILED|REVERSED`) must be
-    enforced.
+    (`INITIATED → PROCESSING → COMPLETED|FAILED`, plus `COMPLETED →
+REVERSED` for refunds) must be enforced.
 11. **Float arithmetic on money.** `invoice.amountPaid + amount` uses JS
     numbers; the moment a decimal sneaks in you get `0.1 + 0.2 ===
 0.30000000000000004`. Use `Decimal`/`big.js` end to end.

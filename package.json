@@ -2,7 +2,7 @@
   "name": "invoice-flow",
   "version": "1.0.0",
   "description": "Tax-compliant invoice and payment system for Nigerian businesses",
-  "main": "dist/server.ts",
+  "main": "dist/server.js",
   "scripts": {
     "dev": "npx tsx watch src/server.ts",
     "build": "tsc",

@@ -267,10 +267,6 @@ export class InvoiceService {
 
     if (!invoice) throw new NotFoundError('Invoice not found');
 
-    if (invoice.status === InvoiceStatus.DRAFT) {
-      throw new BadRequestError('Invoice is still in draft');
-    }
-
     if (invoice.status === InvoiceStatus.PENDING_NRS_VERIFICATION) {
       throw new BadRequestError('Invoice is pending NRS verification');
     }
